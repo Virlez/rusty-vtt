@@ -11,6 +11,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.9"
+rollz-core = { git = "https://github.com/Virlez/rollz-core.git", rev = "b08e51b713414e58c285ce266ce2f3eaf65dd008" }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 

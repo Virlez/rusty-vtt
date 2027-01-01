@@ -36,7 +36,7 @@ pub fn apply(w: &mut Value, u: &User, v: &Value) -> Result<bool, (StatusCode, St
     let (message, result) = if kind == "roll" {
         let r = roll(&text(v, "formula", 80)?)?;
         (
-            format!("{} = {}", r.formula, r.total),
+            format!("{} = {}", r.formula, r.display_total()),
             serde_json::to_value(r).unwrap(),
         )
     } else {

@@ -29,6 +29,26 @@ test.describe('Sessions et synchronisation', () => {
     await expect(player.page.getByRole('status')).not.toBeEmpty();
     expect((await gm.state()).world.messages).toHaveLength(2);
   });
+
+  test('Rollz : réussites et détails synchronisés sans fuite des jets privés', async ({ table }) => {
+    const gm = await table.open(), player = await table.open('player');
+    await player.chat('/r 5d6>=1');
+    await expect(gm.panel.locator('.roll strong')).toHaveText('5 réussites');
+    await expect(player.panel.locator('.roll strong')).toHaveText('5 réussites');
+    const shared = (await gm.state()).world.messages.at(-1);
+    expect((await player.state()).world.messages.at(-1)).toEqual(shared);
+    expect(shared.roll.randomSource).toBe('crypto');
+    await player.chat('/blindroll 2d6r6>=1');
+    await expect(gm.panel.locator('.roll strong').last()).toHaveText('2 réussites');
+    await expect(gm.panel.locator('.roll p').last()).toContainText('relance');
+    expect((await player.state()).world.messages).toHaveLength(1);
+    await player.page.reload();
+    await expect(player.panel.locator('.roll strong')).toHaveText('5 réussites');
+    await player.chat('/r 51d6+50d8');
+    await expect(player.page.getByRole('status')).not.toBeEmpty();
+    expect((await gm.state()).world.messages).toHaveLength(2);
+  });
+
 });
 
 test.describe('Documents et rencontre', () => {
@@ -45,10 +65,16 @@ test.describe('Documents et rencontre', () => {
     await gm.page.getByRole('searchbox').fill('absent');
     await expect(gm.panel.getByRole('heading', { name: 'Sentinelle E2E' })).not.toBeVisible();
     await gm.page.getByRole('searchbox').fill('Sentinelle');
+    const actor = (await gm.state()).world.actors.find(a => a.name === 'Sentinelle E2E');
+    const update = await gm.page.request.post('/api/action', { data: {kind: 'update_actor', id: actor.id, initiative: 100} });
+    expect(update.ok()).toBe(true);
     await gm.panel.getByRole('button', { name: '⚔ Initiative' }).click();
     await gm.page.getByRole('searchbox').clear();
     await gm.tab('Rencontre');
     await expect(gm.panel).toContainText('Sentinelle E2E');
+    const rolled = (await gm.state()).world.combat.order.find(e => e.id === actor.id).initiative;
+    expect(rolled).toBeGreaterThanOrEqual(101);
+    expect(rolled).toBeLessThanOrEqual(120);
     await gm.page.getByRole('button', { name: 'Tour suivant →' }).click();
     await expect(gm.panel).toContainText('Round 2');
   });
@@ -108,6 +134,18 @@ test.describe('Scènes, sauvegarde et modules', () => {
     await gm.page.getByLabel('Carte de la scène').click({ position: { x: 300, y: 300 } });
     await gm.page.keyboard.press('1');
     await expect(gm.panel.locator('.roll small')).toHaveText('2d6+4');
+  });
+
+  test('un raccourci Rollz avancé reste utilisable après rechargement', async ({ table }) => {
+    const gm = await table.open();
+    await gm.page.locator('#macro-slots button').first().click({ button: 'right' });
+    await gm.modal.getByLabel('Formule de dés (vide pour effacer)').fill('5d6R1>=1');
+    await gm.save();
+    await gm.page.reload();
+    await expect(gm.page.locator('#macro-slots button').first()).toContainText('5d6R1>=1');
+    await gm.page.locator('#macro-slots button').first().click();
+    await expect(gm.panel.locator('.roll strong')).toHaveText('5 réussites');
+    await expect(gm.panel.locator('.roll p')).toContainText('relance');
   });
 
   test('jets aveugles et personnels filtrés entre navigateur joueur et MJ', async ({ table }) => {

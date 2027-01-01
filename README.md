@@ -31,7 +31,7 @@ Le serveur intègre l’interface à la compilation. Cette édition publique dis
 - **Brouillard manuel** : glisser un rectangle pour masquer une zone ; Monde permet de tout dissiper. Les pions et notes dont le centre est couvert sont retirés des données envoyées aux joueurs. L'image de fond complète reste accessible au navigateur : ce masque ne protège pas les détails secrets d'une image.
 - **Notes de carte** : créer une note avec l'outil plume puis double-cliquer près de son marqueur pour la lire.
 - **Personnages** : fiches génériques avec PV, défense, propriétaire et notes de capacités/équipement. Chaque joueur peut modifier ses fiches et les fiches partagées. Les notes des autres fiches sont filtrées côté serveur. Les fiches et les pions sont actuellement deux documents distincts : leurs PV ne sont pas liés automatiquement.
-- **Dés et chat** : boutons d4 à d100 ou `/r 2d6+3`. Le serveur tire et conserve les résultats, avec détail des dés. Les sommes et soustractions sont prises en charge, jusqu'à 100 dés. Historique limité à 500 messages.
+- **Dés et chat** : boutons d4 à d100 ou `/r 2d6+3`. Le serveur tire et conserve les résultats, avec détail des dés. Les sommes et soustractions, seuils de réussite (`5d6>=4`) et relances uniques (`2d6R1`) sont pris en charge, jusqu'à 100 dés. Le moteur natif Rollz Core v0.1.0 utilise l’aléa cryptographique du serveur, sans service externe. Un seul résultat par message ; les répétitions et formules multiples ne sont pas proposées. Historique limité à 500 messages.
 - **Combat** : bouton Initiative depuis une fiche, tri par initiative tirée, tour suivant et compteur de rounds. États descriptifs avec durée, pause et expiration au nouveau round pour les participants. Aucun calcul générique automatique de dégâts.
 - **Journal** : pages partagées ou réservées au MJ. **Objets** : catalogue descriptif.
 - **Ambiance** : ajouter une URL audio ; chaque navigateur dispose de son lecteur local avec boucle. La lecture audio n'est pas synchronisée entre participants.
@@ -99,7 +99,7 @@ Le scénario HTTP lance son propre serveur sur le port 3017 avec des données te
 
 ## Architecture et périmètre
 
-`src/main.rs` : serveur Axum/Tokio, stockage JSON, projection MJ/joueur, générateur de dés, opérations de documents et notifications SSE. `web/` : interface intégrée dans le binaire à la compilation. Le serveur sérialise les mutations d'un monde avec un verrou ; les clients rechargent leur projection après chaque notification. C'est adapté à une petite table, sans journal transactionnel de base de données ni protocole de synchronisation de grandes campagnes.
+`src/main.rs` : serveur Axum/Tokio, stockage JSON, projection MJ/joueur, opérations de documents et notifications SSE. `src/dice.rs` : adaptation native de Rollz Core et limites locales. `web/` : interface intégrée dans le binaire à la compilation. Le serveur sérialise les mutations d'un monde avec un verrou ; les clients rechargent leur projection après chaque notification. C'est adapté à une petite table, sans journal transactionnel de base de données ni protocole de synchronisation de grandes campagnes.
 
 Cette version fournit le socle d'une partie, l’adaptation 5e et les fonctions avancées décrites plus bas. Elle n'atteint pas la parité avec Foundry : éclairage dynamique, exploration persistante, macros extensibles, import complet de mondes Foundry, comptes joueurs sécurisés, audio synchronisé, vidéo/voix et bibliothèque de campagnes restent à développer. La vision limitée et les collisions sont activables ; le brouillard rectangulaire reste manuel.
 
@@ -127,3 +127,7 @@ Activer **Créateur de personnage 5e — Français** dans **Paramètres → Gér
 Le chat propose jets MJ, aveugles et personnels, ainsi que les murmures (`/gmroll`, `/blindroll`, `/selfroll`, `/w "Nom" message`). Les noms sont authentifiés par les secrets individuels configurés par l'hôte. Les combattants masqués par le brouillard, la vision ou leur option cachée sont retirés de l'ordre de combat envoyé aux joueurs ; le tour affiché est recalculé. **Personnages/Rencontre → États et durées** ajoute les états temporisés descriptifs, sans modifier automatiquement les caractéristiques.
 
 Test HTTP isolé : `node tests/advanced.mjs target/debug/rusty-vtt.exe`.
+
+## Licence du programme lié
+
+Les sources Rusty VTT conservent leur notice MIT. Rollz Core est sous GPL-3.0-only ; la redistribution du binaire combiné doit respecter GPL-3.0 et fournir le code source correspondant. Voir [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
