@@ -907,7 +907,7 @@ pub fn apply(w: &mut Value, u: &User, v: &Value) -> Result<bool, (StatusCode, St
             let mut values = vec![];
             let mut details = vec![];
             for _ in 0..6 {
-                let mut dice: Vec<i64> = (0..4).map(|_| rand::rng().random_range(1..=6)).collect();
+                let mut dice: Vec<i64> = dice::draw(4, 6)?.into_iter().map(i64::from).collect();
                 dice.sort();
                 values.push(dice[1..].iter().sum::<i64>());
                 details.push(dice);
@@ -927,7 +927,7 @@ pub fn apply(w: &mut Value, u: &User, v: &Value) -> Result<bool, (StatusCode, St
             let cl = lookup("classes", d["data"]["class"].as_str().unwrap_or(""))
                 .ok_or(bad("Classe inconnue"))?;
             let target = find(drafts(w), &v["id"])?;
-            target["hp_roll"] = json!(rand::rng().random_range(1..=cl["hd"].as_i64().unwrap()));
+            target["hp_roll"] = json!(dice::one(cl["hd"].as_i64().unwrap())?);
             target["hp_roll_class"] = cl["id"].clone();
         }
         "builder_commit" => {
@@ -993,14 +993,10 @@ pub fn apply(w: &mut Value, u: &User, v: &Value) -> Result<bool, (StatusCode, St
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let heal: i64 = dice
-                    .iter()
-                    .skip(used as usize)
-                    .take(n as usize)
-                    .map(|d| {
-                        (rand::rng().random_range(1..=d["die"].as_i64().unwrap_or(8)) + con).max(0)
-                    })
-                    .sum();
+                let mut heal = 0i64;
+                for d in dice.iter().skip(used as usize).take(n as usize) {
+                    heal += (super::dice::one(d["die"].as_i64().unwrap_or(8))? + con).max(0);
+                }
                 a["hp"] = json!((integer(&a["hp"], 0) + heal).min(integer(&a["max_hp"], 1)));
                 a["dnd5e"]["hit_dice_spent"] = json!(used + n);
             }

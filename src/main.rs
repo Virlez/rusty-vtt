@@ -24,6 +24,8 @@ use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 mod builder;
 mod chat;
+mod dice;
+use dice::roll;
 mod effects;
 mod modules;
 #[cfg(test)]
@@ -492,88 +494,6 @@ async fn import(State(app): State<App>, headers: HeaderMap, Json(w): Json<Value>
     Ok(Json(snapshot(&i.world, &u, i.revision)))
 }
 
-#[derive(Debug, Serialize)]
-struct Roll {
-    formula: String,
-    total: i64,
-    detail: String,
-}
-fn roll(formula: &str) -> Result<Roll, (StatusCode, String)> {
-    let f = formula.to_lowercase().replace(' ', "");
-    if f.len() > 80 {
-        return Err(bad("Formule trop longue"));
-    }
-    let mut total = 0i64;
-    let mut details = vec![];
-    let bytes = f.as_bytes();
-    let mut pos = 0;
-    let mut dice_count = 0u32;
-    while pos < bytes.len() {
-        let sign = if bytes[pos] == b'-' {
-            pos += 1;
-            -1
-        } else {
-            if bytes[pos] == b'+' {
-                pos += 1;
-            }
-            1
-        };
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        let digits = &f[start..pos];
-        if pos < bytes.len() && bytes[pos] == b'd' {
-            pos += 1;
-            let count = if digits.is_empty() {
-                1
-            } else {
-                digits
-                    .parse::<u32>()
-                    .map_err(|_| bad("Nombre de dés invalide"))?
-            };
-            let start = pos;
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                pos += 1;
-            }
-            let sides = f[start..pos]
-                .parse::<u32>()
-                .map_err(|_| bad("Faces manquantes"))?;
-            dice_count = dice_count.checked_add(count).ok_or(bad("Trop de dés"))?;
-            if count == 0 || dice_count > 100 || !(2..=100000).contains(&sides) {
-                return Err(bad("Limites : 100 dés, 2 à 100000 faces"));
-            }
-            let results: Vec<u32> = (0..count)
-                .map(|_| rand::rng().random_range(1..=sides))
-                .collect();
-            total += sign * results.iter().map(|n| *n as i64).sum::<i64>();
-            details.push(format!("{sign:+} {count}d{sides}: {results:?}"));
-        } else {
-            if digits.is_empty() {
-                return Err(bad("Formule attendue : 1d20+5 ou 2d6-1"));
-            }
-            let n = digits
-                .parse::<i64>()
-                .map_err(|_| bad("Modificateur invalide"))?;
-            if n > 1000000 {
-                return Err(bad("Modificateur trop grand"));
-            }
-            total += sign * n;
-            details.push(format!("{:+}", sign * n));
-        }
-        if pos < bytes.len() && bytes[pos] != b'+' && bytes[pos] != b'-' {
-            return Err(bad("Opérateur invalide"));
-        }
-    }
-    if f.is_empty() {
-        return Err(bad("Formule requise"));
-    }
-    Ok(Roll {
-        formula: f,
-        total,
-        detail: details.join(" ; "),
-    })
-}
 fn text(v: &Value, key: &str, max: usize) -> Result<String, (StatusCode, String)> {
     let s = v[key].as_str().unwrap_or("").trim();
     if s.is_empty() || s.len() > max {
@@ -626,22 +546,6 @@ fn apply(w: &mut Value, u: &User, v: &Value) -> Result<(), (StatusCode, String)>
         return Err(forbidden());
     }
     match kind {
-        "chat" | "roll" => {
-            let (message, r) = if kind == "roll" {
-                let r = roll(&text(v, "formula", 80)?)?;
-                (
-                    format!("{} = {}", r.formula, r.total),
-                    serde_json::to_value(r).unwrap(),
-                )
-            } else {
-                (text(v, "text", 4000)?, Value::Null)
-            };
-            let m = collection(w, "messages")?;
-            m.push(json!({"id":id(),"author":u.name,"text":message,"roll":r}));
-            if m.len() > 500 {
-                m.remove(0);
-            }
-        }
         "move_token" => {
             let s = scene(w)?;
             let width = s["width"].as_f64().unwrap_or(1600.);
@@ -787,8 +691,18 @@ fn apply(w: &mut Value, u: &User, v: &Value) -> Result<(), (StatusCode, String)>
                 .ok_or(bad("Combattant introuvable"))?;
             let order = w["combat"]["order"].as_array_mut().unwrap();
             if !order.iter().any(|a| a["id"] == candidate["id"]) {
-                order.push(json!({"id":candidate["id"],"name":candidate["name"],"initiative":rand::rng().random_range(1..=20)+candidate["initiative"].as_i64().unwrap_or(0)}));
-                order.sort_by_key(|a| -a["initiative"].as_i64().unwrap_or(0));
+                // Older saved/edited modifiers may be JSON floats (e.g. 2.0).
+                let modifier = if candidate["initiative"].is_null() {
+                    0
+                } else {
+                    let value = num(&candidate, "initiative", -10000., 10000.)?;
+                    if value.fract() != 0. {
+                        return Err(bad("L’initiative doit être entière"));
+                    }
+                    value as i64
+                };
+                order.push(json!({"id":candidate["id"],"name":candidate["name"],"initiative":dice::one(20)? + modifier}));
+                order.sort_by_key(|a| std::cmp::Reverse(a["initiative"].as_i64().unwrap_or(0)));
             }
         }
         "combat_next" => {
@@ -1150,6 +1064,59 @@ mod tests {
         assert_eq!(view["world"]["combat"]["order"], json!([]));
         assert_eq!(view["world"]["combat"]["turn"], 0);
     }
+    #[test]
+    fn initiative_keeps_saved_integer_modifier_including_legacy_float() {
+        let gm = User {
+            name: "MJ".into(),
+            role: "gm".into(),
+        };
+        let mut world = demo();
+        apply(
+            &mut world,
+            &gm,
+            &json!({"kind":"update_actor","id":"hero","initiative":100}),
+        )
+        .unwrap();
+        apply(&mut world, &gm, &json!({"kind":"combat_add","id":"hero"})).unwrap();
+        let rolled = world["combat"]["order"][0]["initiative"].as_i64().unwrap();
+        assert!((101..=120).contains(&rolled), "modifier ignored: {rolled}");
+    }
+
+    #[test]
+    fn rollz_threshold_and_reroll_use_shared_semantics() {
+        let threshold = roll("10d6>=1").unwrap();
+        assert_eq!(threshold.total, 10);
+        assert!(threshold.detail.contains("10 réussites"));
+        let miss = roll("10d6>=7").unwrap();
+        assert_eq!(miss.total, 0);
+        let reroll = roll("2d6r6>=1").unwrap();
+        assert_eq!(reroll.total, 2);
+        assert!(reroll.detail.contains("relance"));
+    }
+
+    #[test]
+    fn rollz_adapter_preserves_legacy_arithmetic_and_limits() {
+        let constant = roll(" 10 + 5 - 3 ").unwrap();
+        assert_eq!(
+            (constant.total, constant.detail.as_str()),
+            (12, "+10 ; +5 ; -3")
+        );
+        for formula in [
+            "1d6d6",
+            "1d6+",
+            "d1",
+            "1d100001",
+            "51d6+50d8",
+            "1d6+1000001",
+            "2x d6",
+            "d6;d6",
+            "42+",
+        ] {
+            assert!(roll(formula).is_err(), "{formula}");
+        }
+        assert!(roll("100d100000").is_ok());
+    }
+
     #[test]
     fn dice_boundaries() {
         for _ in 0..100 {
