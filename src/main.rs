@@ -743,18 +743,34 @@ fn apply(w: &mut Value, u: &User, v: &Value) -> Result<(), (StatusCode, String)>
     }
     Ok(())
 }
-async fn action(State(app): State<App>, headers: HeaderMap, Json(v): Json<Value>) -> ApiResult {
-    let mut i = app.inner.lock().await;
-    let u = user(&headers, &i)?;
+fn authorized_action(i: &mut Inner, headers: &HeaderMap) -> Result<User, (StatusCode, String)> {
+    let u = user(headers, i)?;
     if !i
         .sessions
-        .get_mut(session_key(&headers).unwrap())
+        .get_mut(session_key(headers).unwrap())
         .unwrap()
         .actions
         .allow(120)
     {
         return Err(security::throttled());
     }
+    Ok(u)
+}
+async fn validate_roll(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> ApiResult {
+    {
+        let mut i = app.inner.lock().await;
+        authorized_action(&mut i, &headers)?;
+    }
+    dice::validate_formula(&text(&v, "formula", 80)?)?;
+    Ok(Json(json!({"valid": true})))
+}
+async fn action(State(app): State<App>, headers: HeaderMap, Json(v): Json<Value>) -> ApiResult {
+    let mut i = app.inner.lock().await;
+    let u = authorized_action(&mut i, &headers)?;
     let mut next = i.world.clone();
     if !builder::apply(&mut next, &u, &v)? && !modules::apply(&mut next, &u, &v)? {
         apply(&mut next, &u, &v)?;
@@ -871,6 +887,10 @@ async fn main() {
         .route("/api/logout", post(logout))
         .route("/api/state", get(state))
         .route("/api/action", post(action))
+        .route(
+            "/api/roll/validate",
+            post(validate_roll).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/events", get(event_stream))
         .route("/api/export", get(export))
         .route("/api/import", post(import))

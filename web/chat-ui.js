@@ -31,10 +31,10 @@
     const input = document.querySelector('#message'), text = input.value.trim();
     if (!text) return;
     let kind = 'chat', data = {text};
-    const command = text.match(/^\/(r|roll|gmroll|gmr|blindroll|br|selfroll|sr)\s+(.+)$/i);
+    const command = text.match(/^\/(r|roll|gmroll|gmr|blindroll|br|selfroll|sr)(?:\s+([\s\S]*))?$/i);
     const whisper = text.match(/^\/w\s+(?:"([^"]+)"|(\S+))\s+([\s\S]+)$/i);
     if (command) {
-      kind = 'roll'; data = {formula: command[2]};
+      kind = 'roll'; data = {formula: command[2] ?? ''};
       const cmd = command[1].toLowerCase();
       if (['gmroll','gmr'].includes(cmd)) data.mode = 'gm';
       if (['blindroll','br'].includes(cmd)) data.mode = 'blind';

@@ -98,16 +98,39 @@ fn tokens(formula: &str) -> Result<Vec<Token>, Error> {
     Ok(tokens)
 }
 
-pub(crate) fn roll(formula: &str) -> Result<Roll, Error> {
-    let formula = formula.to_lowercase().replace(' ', "");
+// A single side-effect-free validation path for both the roll and macro editor.
+fn normalize_and_parse(formula: &str) -> Result<(String, Vec<Token>), Error> {
+    let formula: String = formula
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{feff}')
+        .collect();
     if formula.len() > 80 {
         return Err(bad("Formule trop longue"));
     }
     let tokens = tokens(&formula)?;
+    Ok((formula, tokens))
+}
+
+pub(crate) fn validate_formula(formula: &str) -> Result<(), Error> {
+    normalize_and_parse(formula).map(|_| ())
+}
+
+pub(crate) fn roll(formula: &str) -> Result<Roll, Error> {
+    roll_with_draw(formula, Some("crypto"), rollz_core::crypto_draw)
+}
+
+// The only injectable boundary is entropy; parser, engine and rendering remain real.
+fn roll_with_draw(
+    formula: &str,
+    source: Option<&'static str>,
+    mut draw: impl FnMut(u32, u32) -> rollz_core::Result<Vec<u32>>,
+) -> Result<Roll, Error> {
+    let (formula, tokens) = normalize_and_parse(formula)?;
     // The pinned native engine only awaits the supplied provider. `ready` keeps
     // evaluation in this synchronous world transaction without blocking a runtime.
     let result = evaluate_tokens(&tokens, RollMode::default(), |count, sides| {
-        ready(rollz_core::crypto_draw(count, sides))
+        ready(draw(count, sides))
     })
     .now_or_never()
     .ok_or_else(entropy_error)?
@@ -159,6 +182,199 @@ pub(crate) fn roll(formula: &str) -> Result<Roll, Error> {
         total: result.total,
         detail: details.join(" ; "),
         total_kind: result.total_kind,
-        random_source: has_dice.then_some("crypto"),
+        random_source: if has_dice { source } else { None },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    // Explicit tape: every draw must have the intended dimensions and all
+    // supplied batches must be consumed. No RNG or evaluator mock.
+    fn fixed(formula: &str, draws: &[(u32, &[u32])]) -> Roll {
+        let mut tape = draws.iter();
+        let result = roll_with_draw(formula, None, |count, sides| {
+            let (expected_sides, numbers) = tape.next().expect("unexpected extra draw");
+            assert_eq!(sides, *expected_sides, "{formula}");
+            assert_eq!(count as usize, numbers.len(), "{formula}");
+            Ok(numbers.to_vec())
+        })
+        .unwrap();
+        assert!(tape.next().is_none(), "unused draw for {formula}");
+        result
+    }
+
+    #[test]
+    fn signed_mixed_dice_and_same_size_groups_keep_their_own_values() {
+        let roll = fixed("2d6+1d8-3", &[(6, &[2, 5]), (8, &[8])]);
+        assert_eq!(roll.total, 12);
+        assert_eq!(roll.detail, "+1 2d6: [2, 5] ; +1 1d8: [8] ; -3");
+        let roll = fixed("-2d6+1d6-4", &[(6, &[1, 6, 4])]);
+        assert_eq!(roll.total, -7);
+        assert_eq!(roll.detail, "-1 2d6: [1, 6] ; +1 1d6: [4] ; -4");
+        assert_eq!(roll.display_total(), "-7");
+    }
+
+    #[test]
+    fn threshold_is_inclusive_and_success_totals_are_not_sums() {
+        let roll = fixed("5d6>=4", &[(6, &[1, 3, 4, 5, 6])]);
+        assert_eq!(roll.total, 3);
+        assert_eq!(roll.total_kind, TotalKind::Successes);
+        assert_eq!(roll.display_total(), "3 réussites");
+        assert!(roll.detail.contains("≥4 : 3 réussites"));
+        let one = fixed("d6>=4", &[(6, &[4])]);
+        assert_eq!(one.display_total(), "1 réussite");
+        let zero = fixed("3d6>=7", &[(6, &[1, 5, 6])]);
+        assert_eq!(zero.display_total(), "0 réussites");
+        let max = fixed("d100000>=4294967295", &[(100000, &[100000])]);
+        assert_eq!(max.total, 0);
+    }
+
+    #[test]
+    fn rerolls_once_including_another_low_value_and_calculates_only_final_dice() {
+        let roll = fixed("3d6R2>=4", &[(6, &[1, 2, 6]), (6, &[2, 4])]);
+        assert_eq!(roll.total, 2);
+        assert!(roll.detail.contains("[2, 4, 6]"));
+        assert!(roll.detail.contains("initiaux [1, 2, 6]"));
+        assert!(roll.detail.contains("≥4 : 2 réussites"));
+        assert_eq!(roll.display_total(), "2 réussites");
+        // Both rerolled; the resulting 1 must not cause another draw.
+        let once = fixed("2d6R1", &[(6, &[1, 1]), (6, &[1, 6])]);
+        assert_eq!(once.total, 7);
+        assert!(once.detail.contains("[1, 6]"));
+        // No dice qualifies, so no reroll batch may be requested.
+        let kept = fixed("3d6R2", &[(6, &[3, 4, 6])]);
+        assert_eq!(kept.total, 13);
+        let reversed = fixed("3d6>=4R2", &[(6, &[1, 2, 6]), (6, &[2, 4])]);
+        assert_eq!(reversed.total, 2);
+    }
+
+    #[test]
+    fn mixed_threshold_and_regular_dice_do_not_mislabel_the_total() {
+        let roll = fixed("2d6>=4+1d8-3", &[(6, &[3, 4]), (8, &[8])]);
+        assert_eq!(roll.total, 6);
+        assert_eq!(roll.total_kind, TotalKind::Total);
+        assert_eq!(roll.display_total(), "6");
+        let signed = fixed("-2d6>=4+3", &[(6, &[4, 6])]);
+        assert_eq!(signed.total, 1);
+        assert_eq!(signed.display_total(), "1 réussite");
+    }
+
+    #[test]
+    fn accepted_capacity_boundaries_and_maximum_reroll_budget() {
+        let max = vec![100_000; 100];
+        assert_eq!(
+            fixed("100d100000+1000000", &[(100000, &max)]).total,
+            11_000_000
+        );
+        assert_eq!(
+            fixed("-100d100000-1000000", &[(100000, &max)]).total,
+            -11_000_000
+        );
+        assert_eq!(fixed("1d2", &[(2, &[2])]).total, 2);
+        let low = vec![1; 100];
+        let high = vec![6; 100];
+        assert_eq!(fixed("100d6R6>=4", &[(6, &low), (6, &high)]).total, 100);
+        assert_eq!(fixed("+1000000-1000000", &[]).total, 0);
+        let eighty = "+1".repeat(40);
+        assert_eq!(eighty.len(), 80);
+        assert_eq!(fixed(&eighty, &[]).total, 40);
+    }
+
+    #[test]
+    fn rejected_inputs_never_consume_entropy() {
+        let too_long = "1".to_owned() + &"+1".repeat(40);
+        let invalid = [
+            "",
+            " ",
+            "0d6",
+            "d0",
+            "d1",
+            "d100001",
+            "d4294967296",
+            "101d6",
+            "50d6+51d8",
+            "-100d6-1d6",
+            "2147483648d6",
+            "4294967295d6",
+            "d6+1000001",
+            "d6-1000001",
+            "9223372036854775808",
+            "d6R0",
+            "d6R7",
+            "d6R1R2",
+            "d6>=0",
+            "d6>=2>=3",
+            "d6>=4294967296",
+            "d6>4",
+            "d6<=4",
+            "d6=4",
+            "d6%2",
+            "d",
+            "2d",
+            "d-6",
+            "1d6d8",
+            "d6++1",
+            "d6--1",
+            "d6+-1",
+            "d6+",
+            "42+",
+            "-",
+            "d6;d8",
+            "2x d6",
+            "(d6)",
+            "1e3",
+            "é",
+            "１d6",
+            "d6\0",
+            "d6👾",
+            &too_long,
+        ];
+        for formula in invalid {
+            let err = roll_with_draw(formula, None, |_, _| {
+                panic!("invalid formula consumed entropy: {formula:?}")
+            })
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{formula:?}");
+        }
+    }
+
+    #[test]
+    fn whitespace_and_case_normalization_preserve_the_formula_shown_to_players() {
+        let result = fixed(" \t2D6\n>=4 ", &[(6, &[3, 4])]);
+        assert_eq!(result.formula, "2d6>=4");
+        assert_eq!(result.total, 1);
+    }
+
+    #[test]
+    fn wrong_rng_payloads_and_provider_failures_are_not_successful_rolls() {
+        for payload in [vec![], vec![1], vec![1, 2, 3], vec![0, 6], vec![1, 7]] {
+            let error = roll_with_draw("2d6", None, |_, _| Ok(payload.clone())).unwrap_err();
+            assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let error = roll_with_draw("2d6", None, |_, _| {
+            Err(rollz_core::RollError("indisponible".into()))
+        })
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let pure = serde_json::to_value(fixed("3-1", &[])).unwrap();
+        assert_eq!(pure["total"], json!(2));
+        assert!(pure.get("randomSource").is_none());
+        let real = serde_json::to_value(roll("d6").unwrap()).unwrap();
+        assert_eq!(real["randomSource"], "crypto");
+    }
+
+    proptest! {
+        #[test]
+        fn generated_mixed_signed_formula_matches_independent_math(a in 1u32..=6,b in 1u32..=6,c in 1u32..=8,modifier in -1000i64..=1000) {
+            let formula=format!("2d6>=4-1d8{modifier:+}");
+            let result=fixed(&formula,&[(6,&[a,b]),(8,&[c])]);
+            let expected=i64::from(a>=4)+i64::from(b>=4)-i64::from(c)+modifier;
+            prop_assert_eq!(result.total,expected);
+            prop_assert_eq!(result.total_kind,TotalKind::Total);
+        }
+    }
 }

@@ -35,3 +35,45 @@ Mission : explorer le remplacement du moteur de dés en privilégiant la non-ré
 Couvert : commandes, dés rapides, macros, résultats multiples par table mais un seul résultat par message, confidentialité des cinq modes, relances et seuils, reconnexion, redémarrage, limites et régression 5e. Les anciennes sauvegardes sans `totalKind` restent affichées comme avant. Les formules à répétitions ou séparées par `;` ne sont pas proposées ; pas de nouvelle interface d'avantage/désavantage. Pas de test sur une campagne réelle, OS Windows ni navigateur Safari physique. Les tests Firefox et WebKit sont pris en charge par la CI GitHub existante, séparée de la session Chromium locale.
 
 Les deux anomalies détectées ont été transformées en tests automatisés ciblés. Aucun changement de scénario, de permissions ni de publication de binaire. Les termes GPL-3.0 du programme lié sont explicités dans les notices et restent à valider avant redistribution.
+
+# Campagne complémentaire : formules et limites
+
+**Base :** `25d122c17f7e6fc7f7d9c2d7646e82c4dc4ecd74` (PR #10). **Charte :** rompre les hypothèses du consommateur Rusty VTT à la frontière formule → parsing → tirage → détail → chat/macro. Les contrôles déterministes de présentation ne remplacent pas les jets réels. Timebox : 25 min, arrêt après couverture ciblée et retests ; monde de démonstration isolé. Chromium 151 et Firefox 151, trois contextes indépendants ; aucun service externe.
+
+## Oracles indépendants (Rust)
+
+Le parseur, l'évaluateur Rollz et le formateur de Rusty sont réellement exécutés. Seule la source d'entropie est injectée via une bande de valeurs fixes ; chaque appel doit respecter le nombre de dés et les faces, aucune demande supplémentaire n'est tolérée. Cas clés :
+
+| Formule | Valeurs fixes / oracle attendu |
+| --- | --- |
+| `2d6+1d8-3` | `[2,5]`, `[8]` ⇒ 12 |
+| `-2d6+1d6-4` | pool d6 `[1,6,4]` ⇒ −7 ; ordre et signes conservés |
+| `5d6>=4` | `[1,3,4,5,6]` ⇒ 3 réussites, égalité comprise |
+| `d6>=4` / `3d6>=7` | 4 ⇒ 1 réussite ; seuil impossible ⇒ 0 |
+| `3d6R2>=4` | originaux `[1,2,6]`, relances `[2,4]` ⇒ finaux `[2,4,6]`, 2 réussites ; le 2 relancé n'est pas relancé encore |
+| `2d6R1` | `[1,1]` puis `[1,6]` ⇒ 7, exactement deux demandes |
+| `3d6R2` | `[3,4,6]` ⇒ 13, aucune demande de relance |
+| `2d6>=4+1d8-3` | `[3,4]`, `[8]` ⇒ total 6 (pas « 6 réussites ») |
+| `-2d6>=4+3` | `[4,6]` ⇒ une réussite nette signée |
+| `100d100000+1000000` / `-100d100000-1000000` | tous les dés à 100 000 ⇒ +11 000 000 / −11 000 000 |
+| `100d6R6>=4` | 100 originaux puis 100 relances ; 100 réussites, exactement 200 valeurs demandées |
+| 80 caractères `+1` × 40 | 40, aucune entropie consommée |
+
+44 entrées refusées et vérifiées **avant tout appel à l'entropie** : agrégat > 100 dés y compris négatifs, faces 0/1/100 001 et overflow u32, nombre de dés 0 et overflow i32/u32, modificateurs au-delà de ±1M et overflow i64, 81 caractères, relances 0/hors faces/doublées, seuil nul/doublé/overflow, opérateurs manquants ou doublés, comparateurs non supportés, parenthèses, syntaxe de répétitions/multi-formules non proposée, caractères Unicode non reconnus, NUL, vide. Les seuils > nombre de faces sont valides et donnent zéro réussite ; ils ne sont pas confondus avec un seuil interdit de zéro. Les cas limites autorisés et refusés sont des partitions explicites.
+
+Fournisseur : réponses vides, trop courtes, trop longues, avec zéro/hors faces, et erreur d'entropie donnent une erreur contrôlée 500. Un calcul constant n'a pas de faux `randomSource`; un jet réel est étiqueté `crypto`. Test génératif supplémentaire : formule mixte signée, valeurs d6/d8 et modificateur générés, résultat recalculé indépendamment (`nombre de succès - d8 + modificateur`).
+
+**Mutations ciblées** (modifications temporaires de l'adaptateur restaurées avant vérification finale) : quota 101, min faces 1, max faces 100001, modificateur 1000001, longueur 81, opérateur absent accepté, succès affichés comme une somme, signe du détail perdu, originaux remplacés par les finaux. **9/9 détectées**, pas un score global de mutation du dépôt.
+
+## Anomalies reproduites et corrigées
+
+1. Commande `/blindroll` vide (ou multiligne) tombait dans le parcours chat public : trace réelle `kind:chat, mode:public`. Les alias de jet restent des jets même incomplets ; refus sans mutation, légitime multiligne normalisée et filtrée correctement. Régression E2E rouge puis verte.
+2. Une macro `0d6`, `d6R7` ou autre formule invalide pouvait remplacer une macro valide (filtre lexical). Validation côté serveur par le même parseur avant enregistrement local. Nouvelle route authentifiée, limite JSON 4 Kio, budget partagé 120 actions/minute, zéro tirage, zéro persistance/révision et aucune donnée de jeu retournée. E2E : 401, 400, 413, 429, cas valides et session MJ indépendante ; ancien raccourci reste utilisable après reload. Régression rouge puis verte.
+3. Les espaces/tabulations/sauts de ligne étaient retirés par Rollz mais pas tous par le résultat Rusty : normalisation unique, test unitaire rouge puis vert.
+4. À 1 024 × 768, une formule valide de 80 caractères produisait un élément de 642 px dans 268 px (panneau 657 px pour 298 px). Retour à la ligne du détail et de la formule ; mesure après correction 298/298 dans les deux navigateurs. Régression E2E rouge puis verte.
+
+## Recette réelle après correction
+
+Dans **Chromium et Firefox**, douze formules positives / négatives / mixtes et aux limites jouées avec de vrais dés. Comparaison exacte de l'identifiant, du résultat et des détails dans les trois snapshots ; calcul dé par dé à partir des valeurs affichées (pas du moteur). Exemples Chromium : `8d6>=4` 2 réussites, `4d6R2>=5` 3 réussites, `2D6 + 1d8 - 3` total 11, `-100d100000-1000000` total -6 040 548 ; Firefox : `8d6>=4` 4 réussites, `4d6R2>=5` 1 réussite, `-100d100000-1000000` total -6 095 766. Ces valeurs sont des observations, pas des oracles constants. 16 entrées invalides par navigateur : historique des autres joueurs intact, saisie préservée. Tour de confidentialité (commandes vides/multilignes), validation des macros, rechargement, viewport 1024×768 ; aucun débordement ni exception JS de la page après correction.
+
+En plus des 44 tests Rust précédents : 9 tests Rust (dont la matrice des 44 refus et le test génératif), 5 nouveaux E2E par navigateur. 53 tests Rust, Clippy strict et 7 suites HTTP ; 18/18 E2E Chromium local (suite entière), 5/5 nouveaux E2E Firefox local. La CI existante exécute la suite entière Chromium, Firefox et WebKit. Pas de test statistique visant à « prouver » l'aléa cryptographique ; ce contrôle n'est pas pertinent pour cette frontière. Pas de test de charge sur une instance publique, ni de changement de syntaxe des répétitions ou de mode de jeu.
