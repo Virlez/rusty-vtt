@@ -132,3 +132,48 @@ test('la formule maximale de 80 caractères reste lisible sur une fenêtre étro
   expect(await gm.panel.locator('.roll small').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
   expect(await gm.panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
 });
+
+test('réussites à zéro, au singulier et négatives : rendu et texte identiques', async ({table}) => {
+  const gm = await table.open(), player = await table.open('player');
+  const cases = [
+    ['1d2>=1', 1, '1 réussite'],
+    ['2d2>=3', 0, '0 réussites'],
+    ['-1d2>=1', -1, '-1 réussites'],
+    ['2-3', -1, '-1'],
+  ];
+  for (const [index, [formula, total, display]] of cases.entries()) {
+    await player.chat('/r ' + formula);
+    await expect(gm.panel.locator('.roll')).toHaveCount(index + 1);
+    for (const app of [gm, player]) {
+      await expect(app.panel.locator('.roll strong').last()).toHaveText(display);
+      await expect(app.panel.locator('.entry-text').last()).toHaveText(`${formula} = ${display}`);
+      const message = (await app.state()).world.messages.at(-1);
+      expect(message.roll.total).toBe(total);
+      expect(message.roll.totalKind).toBe(formula.includes('>=') ? 'successes' : 'total');
+    }
+  }
+});
+
+test('les alias des jets privés respectent leur visibilité malgré le sélecteur public', async ({table}) => {
+  const gm = await table.open(), player = await table.open('player');
+  const stateCases = [
+    ['/GMR 1d2>=1', 'gm', 1, 1],
+    ['/br 1d2>=1', 'blind', 2, 1],
+    ['/sr 1d2>=1', 'self', 2, 2],
+  ];
+  for (const [command, visibility, gmCount, playerCount] of stateCases) {
+    await player.chat(command);
+    await expect(gm.panel.locator('.roll')).toHaveCount(gmCount);
+    await expect(player.panel.locator('.roll')).toHaveCount(playerCount);
+    const gmMessages = (await gm.state()).world.messages;
+    const playerMessages = (await player.state()).world.messages;
+    expect(gmMessages).toHaveLength(gmCount);
+    expect(playerMessages).toHaveLength(playerCount);
+    const visible = visibility === 'self' ? playerMessages : gmMessages;
+    expect(visible.at(-1).mode).toBe(visibility);
+    expect(visible.at(-1).roll.total).toBe(1);
+  }
+  await player.page.reload();
+  await expect(player.panel.locator('.roll')).toHaveCount(2);
+  expect((await player.state()).world.messages.map(message => message.mode)).toEqual(['gm', 'self']);
+});
