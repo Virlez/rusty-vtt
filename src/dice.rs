@@ -367,6 +367,58 @@ mod tests {
         assert_eq!(real["randomSource"], "crypto");
     }
 
+    #[test]
+    fn direct_draw_respects_dimensions_and_rejects_invalid_requests() {
+        // Independent, deterministic assertions: the values are random, but their
+        // count and inclusive bounds are not. A constant single die cannot pass.
+        for (count, sides) in [(1, 2), (4, 6), (100, 100_000)] {
+            let values = draw(count, sides).unwrap();
+            assert_eq!(values.len(), count as usize);
+            assert!(values.iter().all(|value| (1..=sides).contains(value)));
+        }
+        for (count, sides) in [(0, 6), (4, 0), (10_002, 6)] {
+            assert_eq!(
+                draw(count, sides).unwrap_err().0,
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn single_die_rejects_invalid_faces_without_sampling() {
+        for sides in [i64::MIN, -1, 0, 1, 100_001, i64::MAX] {
+            assert_eq!(one(sides).unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+        for sides in [2, 20, 100_000] {
+            assert!((1..=sides).contains(&one(sides).unwrap()));
+        }
+    }
+
+    #[test]
+    fn macro_validation_rejects_invalid_formulas_and_accepts_boundaries() {
+        for valid in ["1d2", "100d100000", "-2d6r1>=4+1000000", "3-1"] {
+            assert!(validate_formula(valid).is_ok(), "{valid}");
+        }
+        let at_limit = "+1".repeat(40);
+        assert!(validate_formula(&at_limit).is_ok());
+        let past_limit = format!("1{at_limit}");
+        for invalid in [
+            "",
+            "d1",
+            "101d6",
+            "d6+1000001",
+            "d6r7",
+            "d6++1",
+            &past_limit,
+        ] {
+            assert_eq!(
+                validate_formula(invalid).unwrap_err().0,
+                StatusCode::BAD_REQUEST,
+                "{invalid}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn generated_mixed_signed_formula_matches_independent_math(a in 1u32..=6,b in 1u32..=6,c in 1u32..=8,modifier in -1000i64..=1000) {
