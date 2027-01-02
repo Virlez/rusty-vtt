@@ -3,10 +3,15 @@
 examine_re = [
   '\b(user|session_key|session_cookie|owned|covered|num|max_hp)\b',
   '\b(players|bind_address|Window::allow|Window::expired|Session::valid_at)\b',
+  'src/dice.rs:',
   'src/chat.rs:.*\bproject\b',
   'src/effects.rs:.*\badvance_round\b',
   'src/scene_tools.rs:.*\b(blocks|check_move|visible)\b',
 ]
+# The pinned Rollz parser rejects zero dice before applying the sign, so these
+# comparators are equivalent for every token reachable through roll_with_draw.
+# Intentionally pin the exact mutation location: if it moves, re-evaluate it.
+exclude_re = ['^src/dice.rs:153:38: replace < with <= in roll_with_draw$']
 additional_cargo_args = ["--locked", "--offline"]
 additional_cargo_test_args = ["--bin", "rusty-vtt"]
 error_values = ["Default::default()"]
